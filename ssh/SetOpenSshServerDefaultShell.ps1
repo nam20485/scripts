@@ -1,6 +1,7 @@
 function Get-OpenSshServerDefaultShell {
-    $defaultShell = Get-ItemProperty -Path "HKLM:\SOFTWARE\OpenSSH" -Name DefaultShell
-    return $defaultShell
+    # Returns the DefaultShell path, or $null if the value is not set.
+    $defaultShell = Get-ItemProperty -Path "HKLM:\SOFTWARE\OpenSSH" -Name DefaultShell -ErrorAction SilentlyContinue
+    return $defaultShell.DefaultShell
 }
 
 function Set-OpenSshServerDefaultShell {
@@ -11,86 +12,79 @@ function Set-OpenSshServerDefaultShell {
     )
 
     if (-not (Test-Path $ShellPath)) {
-        Write-Output "The path you entered does not exist. Please check the path and try again."        
+        # Write-Warning/Write-Host rather than Write-Output: Write-Output would become part of the return value.
+        Write-Warning "The path you entered does not exist. Please check the path and try again."
+        return $false
     }
-    else {
-        $updatePath = Read-Host "Update the default shell to $ShellPath? (Y/N)"
-        if ($updatePath -ne "Y" -and $updatePath -ne "y") {
-            Write-Output "Operation cancelled by user."                        
-        }
-        else {
-            # export existing registry key to a file for backup
-            function Backup-RegistryKey {
-                param (                    
-                    [string, Mandatory]$RegistryPath                  
-                )               
-                if (Test-Path $regPath) {
-                    $backupFile = "./OpenSshServerDefaultShellBackup.reg"
-                    Export-RegistryKey -Path $RegistryPath -Destination $backupFile -Force
-                    Write-Output "Backup of existing registry key created at $Path"
-                } else {
-                    Write-Output "Registry path $regPath does not exist. No backup created."
-                }
-            }
 
-            New-ItemProperty -Path "HKLM:\SOFTWARE\OpenSSH" -Name DefaultShell -Value $ShellPath -PropertyType String -Force
-            return $true
-        }
-    }    
+    # ConfirmImpact = 'High' makes ShouldProcess prompt "Are you sure you want to perform this action?".
+    if ($PSCmdlet.ShouldProcess("HKLM:\SOFTWARE\OpenSSH", "Set DefaultShell to $ShellPath")) {
+        New-ItemProperty -Path "HKLM:\SOFTWARE\OpenSSH" -Name DefaultShell -Value $ShellPath -PropertyType String -Force -ErrorAction Stop | Out-Null
+        return $true
+    }
 
+    Write-Host "Operation cancelled by user."
     return $false
 }
 
-# export the current default shell to a reg file for backup purposes
+# Writing to HKLM requires an elevated session.
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $isAdmin) {
+    throw "This script must be run as Administrator."
+}
+
+$currentShell = Get-OpenSshServerDefaultShell
+Write-Host "Current default shell: $currentShell"
+
+# export the current registry key to a reg file for backup purposes
+# (reg.exe export handles .reg escaping/encoding and backs up every value in the key)
 $regFilePath = "C:\OpenSshServerDefaultShellBackup.reg"
-$regFileContent = @"
-Windows Registry Editor Version 5.00
-
-[HKEY_LOCAL_MACHINE\SOFTWARE\OpenSSH]
-"@DefaultShell"="$currentShell"
-"@
-Set-Content -Path $regFilePath -Value $regFileContent -Force
-
+reg.exe export "HKLM\SOFTWARE\OpenSSH" $regFilePath /y
 
 # Have user select a new default shell from a list of options or enter their own.
 $defaultShellOptions = @(
-    "I want to enter my own shell path"
+    "I want to enter my own shell path",
     "C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
     "C:\Windows\System32\cmd.exe",
-    "C:\Windows\System32\WindowsPowerShell\v1.0\pwsh.exe",
+    "C:\Program Files\PowerShell\7\pwsh.exe",
     "C:\Windows\System32\bash.exe"
 )
 
-$shellIndex = 1;
+$shellIndex = 1
 foreach ($option in $defaultShellOptions) {
-    Write-Host "${shellIndex}: $option"   
+    Write-Host "${shellIndex}: $option"
     $shellIndex++
 }
 
 $shellUpdated = $false
+$keepCurrent = $false
 
 do {
-$shellSelection = Read-Host "Enter selection for new default shell, 0 to enter your own path, or leave blank to keep current default shell"
+    $shellSelection = (Read-Host "Enter selection (1-$($defaultShellOptions.Count)), or leave blank to keep current default shell").Trim()
+    $parsedSelection = 0
 
-if ($shellSelection -eq "0") {
-    $customShellPath = Read-Host "Enter your own shell path"
-    $shellUpdated = Set-OpenSshServerDefaultShell -ShellPath $customShellPath
-}
-elseif ($shellSelection -eq "") {
-    Write-Output "Keeping current default shell."
-    $shellUpdated = $true
-}
-elseif ($shellSelection -gt 1 -and $shellSelection -lt $defaultShellOptions.Count) {
-    $selectedShell = $defaultShellOptions[$shellSelection]
-    $shellUpdated = Set-OpenSshServerDefaultShell -ShellPath $selectedShell        
-}
-else {
-        Write-Output "Invalid selection. Please select a valid option."
+    if ($shellSelection -eq "") {
+        Write-Host "Keeping current default shell."
+        $keepCurrent = $true
     }
-} while ($shellUpdated -eq $false)
+    elseif ([int]::TryParse($shellSelection, [ref]$parsedSelection) -and $parsedSelection -ge 1 -and $parsedSelection -le $defaultShellOptions.Count) {
+        if ($parsedSelection -eq 1) {
+            $selectedShell = Read-Host "Enter your own shell path"
+        }
+        else {
+            # The menu is 1-based, the array is 0-based
+            $selectedShell = $defaultShellOptions[$parsedSelection - 1]
+        }
+        $shellUpdated = Set-OpenSshServerDefaultShell -ShellPath $selectedShell
+    }
+    else {
+        Write-Host "Invalid selection. Please select a valid option."
+    }
+} while (-not $shellUpdated -and -not $keepCurrent)
 
 if ($shellUpdated) {
-    Write-Output "Default shell updated successfully."
-} else {
-    Write-Output "Failed to update default shell (or no changes made)."
+    Write-Host "Default shell updated successfully."
+}
+else {
+    Write-Host "No changes made."
 }
